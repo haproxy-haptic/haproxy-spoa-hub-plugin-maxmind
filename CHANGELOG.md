@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Added
 
 - **Optional lookup cache**: `cache_size` keeps that many lookup results (one per lookup and input address) in an LRU cache, like HAProxy Enterprise's `maxmind-cache-size`. Off by default. About 170 bytes per entry; a reload starts with an empty cache. Metrics `cache_hits_total` and `cache_misses_total`.
