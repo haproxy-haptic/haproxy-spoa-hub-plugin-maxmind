@@ -96,20 +96,42 @@ impl<'de> Visitor<'de> for AnyLeafVisitor {
     }
 }
 
-/// Build the `PathElement` slice required by [`maxminddb::LookupResult::decode_path`]
-/// from an operator-supplied path. The returned vector borrows from `keys`, so it
-/// must not outlive the input.
+/// One segment of a field path, parsed once when the plugin loads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Segment {
+    Key(String),
+    Index(usize),
+    IndexFromEnd(usize),
+}
+
+impl Segment {
+    pub fn element(&self) -> PathElement<'_> {
+        match self {
+            Self::Key(key) => PathElement::Key(key),
+            Self::Index(index) => PathElement::Index(*index),
+            Self::IndexFromEnd(position) => PathElement::IndexFromEnd(*position),
+        }
+    }
+}
+
+/// The `PathElement`s [`maxminddb::LookupResult::decode_path`] takes, borrowed
+/// from parsed segments.
+pub fn elements(segments: &[Segment]) -> Vec<PathElement<'_>> {
+    segments.iter().map(Segment::element).collect()
+}
+
+/// Parse an operator-supplied path into segments.
 ///
 /// A segment of decimal digits indexes an array from the start (`"0"` is the first
 /// element), and `-` followed by digits counts from the end (`"-1"` is the last),
 /// as in `mmdblookup` and HAProxy Enterprise's `maxmind-lookup`. Every other
 /// segment is a map key. City databases keep subdivisions in an array, so
 /// `["subdivisions", "0", "iso_code"]` reaches the first subdivision's code.
-pub fn compile_path(keys: &[String]) -> Vec<PathElement<'_>> {
+pub fn compile_path(keys: &[String]) -> Vec<Segment> {
     keys.iter().map(|k| compile_segment(k)).collect()
 }
 
-fn compile_segment(segment: &str) -> PathElement<'_> {
+fn compile_segment(segment: &str) -> Segment {
     fn digits(s: &str) -> Option<usize> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -117,11 +139,11 @@ fn compile_segment(segment: &str) -> PathElement<'_> {
         s.parse().ok()
     }
     if let Some(index) = digits(segment) {
-        return PathElement::Index(index);
+        return Segment::Index(index);
     }
     match segment.strip_prefix('-').and_then(digits) {
-        Some(position) if position > 0 => PathElement::IndexFromEnd(position - 1),
-        _ => PathElement::Key(segment),
+        Some(position) if position > 0 => Segment::IndexFromEnd(position - 1),
+        _ => Segment::Key(segment.to_string()),
     }
 }
 
@@ -190,7 +212,8 @@ mod tests {
     #[test]
     fn compile_path_round_trips_three_key_path() {
         let keys = vec!["country".to_string(), "names".to_string(), "de".to_string()];
-        let elements = compile_path(&keys);
+        let segments = compile_path(&keys);
+        let elements = elements(&segments);
         assert_eq!(elements.len(), 3);
         assert!(matches!(elements[0], PathElement::Key("country")));
         assert!(matches!(elements[1], PathElement::Key("names")));
@@ -203,7 +226,8 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let elements = compile_path(&keys);
+        let segments = compile_path(&keys);
+        let elements = elements(&segments);
         assert_eq!(
             elements,
             vec![

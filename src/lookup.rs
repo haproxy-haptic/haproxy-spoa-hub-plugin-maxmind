@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::net::IpAddr;
 
-use maxminddb::{MaxMindDbError, Reader};
+use maxminddb::{LookupResult, MaxMindDbError, Reader};
 use memmap2::{Mmap, MmapOptions};
 
 use crate::config::{DatabaseEntry, Lookup, PluginConfig};
-use crate::path::{AnyLeaf, compile_path, path_display};
+use crate::path::{AnyLeaf, Segment, compile_path, elements, path_display};
 use crate::warn_log::WarnOnce;
 
 /// The bytes of one database: mapped from its file, or read into memory.
@@ -85,6 +85,8 @@ pub struct CompiledLookup {
     pub database: String,
     pub input: String,
     pub path: Vec<String>,
+    /// `path`, parsed once at load.
+    pub segments: Vec<Segment>,
     pub path_display: String,
     pub output_var: String,
     pub status_var: String,
@@ -94,10 +96,12 @@ impl CompiledLookup {
     fn from_lookup(lookup: Lookup) -> Self {
         let path_display = path_display(&lookup.path);
         let status_var = format!("{}_status", lookup.output_var);
+        let segments = compile_path(&lookup.path);
         Self {
             name: lookup.name,
             database: lookup.database,
             input: lookup.input,
+            segments,
             path: lookup.path,
             path_display,
             output_var: lookup.output_var,
@@ -159,6 +163,63 @@ impl LookupStatus {
     }
 }
 
+/// The records one message's lookups read, so each database's tree is walked
+/// once per address however many lookups read from it.
+pub struct Records<'a> {
+    databases: &'a LoadedDatabases,
+    walked: Vec<(&'a str, IpAddr, Option<LookupResult<'a, DatabaseBytes>>)>,
+}
+
+impl<'a> Records<'a> {
+    pub fn new(databases: &'a LoadedDatabases) -> Self {
+        Self {
+            databases,
+            walked: Vec::new(),
+        }
+    }
+
+    /// Tree walks so far: one per distinct database and address.
+    pub fn walks(&self) -> usize {
+        self.walked.len()
+    }
+
+    /// The record for `ip` in the lookup's database; `None` when the database
+    /// could not be read, which the caller reports as `error`.
+    fn record(
+        &mut self,
+        lookup: &CompiledLookup,
+        ip: IpAddr,
+    ) -> Option<&LookupResult<'a, DatabaseBytes>> {
+        let position = self
+            .walked
+            .iter()
+            .position(|(database, address, _)| *database == lookup.database && *address == ip);
+        let position = match position {
+            Some(position) => position,
+            None => {
+                let Some((alias, reader)) = self.databases.readers.get_key_value(&lookup.database)
+                else {
+                    // Validation guarantees this is unreachable, but bail safely if it
+                    // ever isn't — surfacing as Error rather than panicking.
+                    log::error!(
+                        "lookup '{}' references unknown database alias '{}' at runtime",
+                        lookup.name,
+                        lookup.database
+                    );
+                    return None;
+                };
+                let result = reader
+                    .lookup(ip)
+                    .inspect_err(|e| log::warn!("lookup '{}' failed for {ip}: {e}", lookup.name))
+                    .ok();
+                self.walked.push((alias.as_str(), ip, result));
+                self.walked.len() - 1
+            }
+        };
+        self.walked[position].2.as_ref()
+    }
+}
+
 /// Execute one compiled lookup against an IP and return the (value, status)
 /// pair to emit as transaction variables.
 ///
@@ -171,26 +232,18 @@ pub fn execute_lookup(
     ip: IpAddr,
     warn: &WarnOnce,
 ) -> (String, LookupStatus) {
-    let reader = match databases.readers.get(&lookup.database) {
-        Some(r) => r,
-        None => {
-            // Validation guarantees this is unreachable, but bail safely if it
-            // ever isn't — surfacing as Error rather than panicking.
-            log::error!(
-                "lookup '{}' references unknown database alias '{}' at runtime",
-                lookup.name,
-                lookup.database
-            );
-            return (String::new(), LookupStatus::Error);
-        }
-    };
+    execute_lookup_in(&mut Records::new(databases), lookup, ip, warn)
+}
 
-    let result = match reader.lookup(ip) {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("lookup '{}' failed for {ip}: {e}", lookup.name);
-            return (String::new(), LookupStatus::Error);
-        }
+/// [`execute_lookup`], reading the record from `records`.
+pub fn execute_lookup_in(
+    records: &mut Records<'_>,
+    lookup: &CompiledLookup,
+    ip: IpAddr,
+    warn: &WarnOnce,
+) -> (String, LookupStatus) {
+    let Some(result) = records.record(lookup, ip) else {
+        return (String::new(), LookupStatus::Error);
     };
 
     if !result.has_data() {
@@ -198,8 +251,7 @@ pub fn execute_lookup(
         return (String::new(), LookupStatus::NotFound);
     }
 
-    let elements = compile_path(&lookup.path);
-    match result.decode_path::<AnyLeaf>(&elements) {
+    match result.decode_path::<AnyLeaf>(&elements(&lookup.segments)) {
         Ok(Some(leaf)) => (leaf.into_string(), LookupStatus::Ok),
         Ok(None) => {
             if warn.should_warn(&lookup.name, &lookup.path_display) {

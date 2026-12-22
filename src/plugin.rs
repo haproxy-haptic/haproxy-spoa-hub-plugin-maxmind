@@ -7,7 +7,9 @@ use haproxy_spoa_hub_plugin_api::{
 use crate::cache::LookupCache;
 use crate::config::PluginConfig;
 use crate::ip::spoe_value_to_ip;
-use crate::lookup::{LoadedDatabases, LookupRouter, LookupStatus, execute_lookup, load};
+use crate::lookup::{
+    LoadedDatabases, LookupRouter, LookupStatus, Records, execute_lookup_in, load,
+};
 use crate::warn_log::WarnOnce;
 
 const WARN_DEDUP_WINDOW: Duration = Duration::from_secs(300);
@@ -37,17 +39,22 @@ impl PluginState {
     }
 
     /// One lookup's result, from the cache when it holds it.
-    fn lookup(&self, idx: usize, ip: std::net::IpAddr) -> (String, LookupStatus) {
+    fn lookup(
+        &self,
+        records: &mut Records<'_>,
+        idx: usize,
+        ip: std::net::IpAddr,
+    ) -> (String, LookupStatus) {
         let lookup = self.router.get(idx);
         let Some(cache) = &self.cache else {
-            return execute_lookup(lookup, &self.databases, ip, &self.warn_once);
+            return execute_lookup_in(records, lookup, ip, &self.warn_once);
         };
         if let Some(hit) = cache.get(idx, ip) {
             METRICS.counter("cache_hits_total", &[], 1);
             return hit;
         }
         METRICS.counter("cache_misses_total", &[], 1);
-        let result = execute_lookup(lookup, &self.databases, ip, &self.warn_once);
+        let result = execute_lookup_in(records, lookup, ip, &self.warn_once);
         cache.insert(idx, ip, result.clone());
         result
     }
@@ -70,6 +77,7 @@ pub fn process_message(
         .ok_or_else(|| format!("no lookup bound to message '{}'", message.name.as_str()))?;
 
     let mut variables: RVec<TxnVariable> = RVec::new();
+    let mut records = Records::new(&state.databases);
 
     for &idx in indices {
         let lookup = router.get(idx);
@@ -85,7 +93,7 @@ pub fn process_message(
 
         let started = std::time::Instant::now();
         let (value, status) = match spoe_value_to_ip(arg_value) {
-            Ok(ip) => state.lookup(idx, ip),
+            Ok(ip) => state.lookup(&mut records, idx, ip),
             Err(e) => {
                 if warn_once.should_warn(&lookup.name, &lookup.path_display) {
                     log::warn!(
