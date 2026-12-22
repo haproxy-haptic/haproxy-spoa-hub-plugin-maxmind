@@ -30,6 +30,12 @@ impl PluginState {
     pub fn new(config: PluginConfig) -> Result<Self, String> {
         let cache = LookupCache::new(config.cache_size);
         let (databases, router) = load(config)?;
+        // The instance a reload creates reports its own state; gauges replace
+        // what the instance before it reported.
+        METRICS.gauge("locked_bytes", &[], databases.locked_bytes() as f64);
+        for (alias, _) in &databases.lock_failures {
+            METRICS.counter("lock_failures_total", &[("database", alias)], 1);
+        }
         Ok(Self {
             databases,
             router,

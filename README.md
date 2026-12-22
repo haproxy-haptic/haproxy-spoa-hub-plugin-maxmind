@@ -125,6 +125,7 @@ curl -v http://localhost:80/ 2>&1 | grep -E 'X-(Country|ASN)'
 | `databases` | table of tables | Operator-chosen alias → `{ path = "...", mmap = true }`. Required, must contain at least one entry. |
 | `lookups` | array of tables | Named extractions. Required, must contain at least one entry. |
 | `cache_size` | integer | Lookup results the LRU cache holds, one per lookup and input address. `0` (default) disables the cache. See [Lookup cache](#lookup-cache). |
+| `lock_databases` | boolean | Lock the mapped databases in memory, so lookups never read from disk. `false` (default) leaves their pages reclaimable. See [Locking databases in memory](#locking-databases-in-memory). |
 
 ### Per-database
 
@@ -194,6 +195,17 @@ A mapped database lives in the kernel's page cache, not in the plugin's own memo
 When the hub reloads the plugin for a new database version, the new instance maps the new file while the old one still serves. The old version's pages are reclaimable too, and are freed when the old instance is dropped, so a reload no longer needs room for two private copies.
 
 With `mmap = false` the plugin reads each file into its own memory: the whole file counts against the process, and a reload briefly holds both versions.
+
+### Locking databases in memory
+
+`lock_databases = true` locks every mapped database in memory (`mlock`) after loading it, as HAProxy Enterprise's `mlock_max` does for its module. The kernel then never drops a database page, so no lookup waits for the disk, but the whole files count against the process's memory as if they were read into it, and a memory limit below them gets the process killed instead of the pages dropped.
+
+Locking needs permission. Without `CAP_IPC_LOCK`, a process may lock at most its `RLIMIT_MEMLOCK` (often 8 MiB); raise that limit to cover the databases, twice over if they change while the hub runs: when the hub reloads the plugin for a new version, the new instance locks the new file while the old instance still holds the old one. In a container the limit usually comes from the container runtime, not from the container spec. A database whose lock is refused keeps serving unlocked, and the plugin logs a warning naming the database and the reason. Databases read into memory (`mmap = false`) are never locked.
+
+| metric | kind | labels |
+|---|---|---|
+| `locked_bytes` | gauge | _(no labels)_ |
+| `lock_failures_total` | counter | `database` |
 
 ### Replacing a database
 

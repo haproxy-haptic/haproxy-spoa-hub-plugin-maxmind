@@ -526,6 +526,24 @@ fn config_cache_size_must_be_a_non_negative_integer() {
 }
 
 #[test]
+fn config_lock_databases_defaults_to_off_and_must_be_a_boolean() {
+    let config = PluginConfig::from_context(&cached_context(None)).unwrap();
+    assert!(!config.lock_databases);
+
+    let mut ctx = cached_context(None);
+    ctx.config
+        .insert(RString::from("lock_databases"), ConfigValue::Bool(true));
+    assert!(PluginConfig::from_context(&ctx).unwrap().lock_databases);
+
+    ctx.config.insert(
+        RString::from("lock_databases"),
+        ConfigValue::String("yes".into()),
+    );
+    let err = PluginConfig::from_context(&ctx).unwrap_err();
+    assert!(err.contains("'lock_databases' must be a boolean"), "{err}");
+}
+
+#[test]
 fn cached_results_match_uncached_ones() {
     let uncached = build_state(&cached_context(None));
     let cached = build_state(&cached_context(Some(ConfigValue::Integer(16))));

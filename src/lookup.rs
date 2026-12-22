@@ -43,21 +43,65 @@ impl DatabaseBytes {
     }
 }
 
+impl DatabaseBytes {
+    /// Lock mapped pages in memory (mlock), so the kernel never drops them and
+    /// a lookup never waits for the disk. Bytes read into memory are not locked.
+    fn lock(&self) -> std::io::Result<bool> {
+        match self {
+            Self::Mapped(map) => map.lock().map(|()| true),
+            Self::Owned(_) => Ok(false),
+        }
+    }
+}
+
 /// All MMDB readers opened at plugin init, keyed by operator alias.
 pub struct LoadedDatabases {
     pub readers: BTreeMap<String, Reader<DatabaseBytes>>,
     mapped: BTreeSet<String>,
+    locked: BTreeMap<String, usize>,
+    /// Databases whose lock was refused, with the reason; they serve unlocked.
+    pub lock_failures: Vec<(String, String)>,
 }
 
 impl LoadedDatabases {
     /// Open every configured database file exactly once.
     pub fn open(entries: &BTreeMap<String, DatabaseEntry>) -> Result<Self, String> {
+        Self::open_with(entries, false)
+    }
+
+    /// [`open`](Self::open), locking the mapped databases in memory when `lock`
+    /// is set. A refused lock leaves that database unlocked and serving.
+    pub fn open_with(
+        entries: &BTreeMap<String, DatabaseEntry>,
+        lock: bool,
+    ) -> Result<Self, String> {
         let mut readers = BTreeMap::new();
         let mut mapped = BTreeSet::new();
+        let mut locked = BTreeMap::new();
+        let mut lock_failures = Vec::new();
         for (alias, entry) in entries {
             let bytes = DatabaseBytes::load(entry);
-            if matches!(bytes, Ok(DatabaseBytes::Mapped(_))) {
-                mapped.insert(alias.clone());
+            if let Ok(loaded) = &bytes {
+                if matches!(loaded, DatabaseBytes::Mapped(_)) {
+                    mapped.insert(alias.clone());
+                }
+                if lock {
+                    match loaded.lock() {
+                        Ok(true) => {
+                            locked.insert(alias.clone(), loaded.as_ref().len());
+                        }
+                        Ok(false) => log::info!(
+                            "database '{alias}' is read into memory (mmap = false), so lock_databases does not lock it"
+                        ),
+                        Err(e) => {
+                            log::warn!(
+                                "database '{alias}': locking its {} bytes in memory failed ({e}); it serves unlocked, so pages the kernel drops are read from disk again. Raise the process's RLIMIT_MEMLOCK or grant it CAP_IPC_LOCK.",
+                                loaded.as_ref().len()
+                            );
+                            lock_failures.push((alias.clone(), e.to_string()));
+                        }
+                    }
+                }
             }
             let reader = bytes
                 .map_err(MaxMindDbError::from)
@@ -67,7 +111,24 @@ impl LoadedDatabases {
                 })?;
             readers.insert(alias.clone(), reader);
         }
-        Ok(Self { readers, mapped })
+        Ok(Self {
+            readers,
+            mapped,
+            locked,
+            lock_failures,
+        })
+    }
+
+    /// Whether the database under `alias` is locked in memory; `None` if unknown.
+    pub fn is_locked(&self, alias: &str) -> Option<bool> {
+        self.readers
+            .contains_key(alias)
+            .then(|| self.locked.contains_key(alias))
+    }
+
+    /// Bytes locked in memory across all databases.
+    pub fn locked_bytes(&self) -> usize {
+        self.locked.values().sum()
     }
 
     /// Whether the database under `alias` is memory-mapped; `None` if unknown.
@@ -289,7 +350,7 @@ pub fn execute_lookup_in(
 /// Build a `LookupRouter` and `LoadedDatabases` from a parsed `PluginConfig`.
 /// Convenience wrapper used by the plugin entry point.
 pub fn load(config: PluginConfig) -> Result<(LoadedDatabases, LookupRouter), String> {
-    let databases = LoadedDatabases::open(&config.databases)?;
+    let databases = LoadedDatabases::open_with(&config.databases, config.lock_databases)?;
     let router = LookupRouter::from_lookups(config.lookups);
 
     // Log unreferenced database aliases so operators notice unused loads.

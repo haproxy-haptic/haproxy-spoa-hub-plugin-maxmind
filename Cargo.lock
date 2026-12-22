@@ -417,6 +417,7 @@ version = "0.6.0"
 dependencies = [
  "criterion",
  "haproxy-spoa-hub-plugin-api",
+ "libc",
  "log",
  "lru",
  "maxminddb",
