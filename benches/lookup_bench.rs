@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use haproxy_spoa_hub_plugin_api::{RHashMap, RString, SpoeMessage, SpoeValue};
+use maxmind_plugin::cache::LookupCache;
 use maxmind_plugin::config::{DatabaseEntry, Lookup};
 use maxmind_plugin::lookup::{CompiledLookup, LoadedDatabases, LookupRouter, execute_lookup};
-use maxmind_plugin::plugin::process_message;
+use maxmind_plugin::plugin::{PluginState, process_message};
 use maxmind_plugin::warn_log::WarnOnce;
 
 fn fixture(name: &str) -> String {
@@ -20,6 +21,7 @@ fn open_databases(entries: &[(&str, &str)]) -> LoadedDatabases {
             (*alias).to_string(),
             DatabaseEntry {
                 path: fixture(file),
+                mmap: true,
             },
         );
     }
@@ -97,11 +99,7 @@ fn bench_lookups(c: &mut Criterion) {
 
     // Three lookups bound to the same SPOE message — measures the union path
     // through process_message, including arg parsing and TxnVariable construction.
-    let combined_dbs = open_databases(&[
-        ("city", "GeoIP2-City-Test.mmdb"),
-        ("asn", "GeoLite2-ASN-Test.mmdb"),
-    ]);
-    let combined_router = LookupRouter::from_lookups(vec![
+    let combined_lookups = vec![
         lookup(
             "country_code",
             "city",
@@ -123,10 +121,25 @@ fn bench_lookups(c: &mut Criterion) {
             &["autonomous_system_number"],
             "geo_asn",
         ),
-    ]);
+    ];
+    let combined = |cache_size: usize| PluginState {
+        databases: open_databases(&[
+            ("city", "GeoIP2-City-Test.mmdb"),
+            ("asn", "GeoLite2-ASN-Test.mmdb"),
+        ]),
+        router: LookupRouter::from_lookups(combined_lookups.clone()),
+        warn_once: WarnOnce::new(Duration::from_secs(300)),
+        cache: LookupCache::new(cache_size),
+    };
     let msg = make_message("geoip-enrich", [89, 160, 20, 128]);
+    let uncached = combined(0);
     c.bench_function("three_lookups_one_message", |b| {
-        b.iter(|| process_message(&combined_dbs, &combined_router, &warn, &msg));
+        b.iter(|| process_message(&uncached, &msg));
+    });
+    // Every iteration after the first is a hit: the cost of a cached message.
+    let cached = combined(1024);
+    c.bench_function("three_lookups_one_message_cached", |b| {
+        b.iter(|| process_message(&cached, &msg));
     });
 }
 

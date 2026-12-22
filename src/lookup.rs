@@ -1,28 +1,80 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::net::IpAddr;
 
 use maxminddb::{MaxMindDbError, Reader};
+use memmap2::{Mmap, MmapOptions};
 
 use crate::config::{DatabaseEntry, Lookup, PluginConfig};
 use crate::path::{AnyLeaf, compile_path, path_display};
 use crate::warn_log::WarnOnce;
 
-/// All MMDB readers loaded into memory at plugin init, keyed by operator alias.
+/// The bytes of one database: mapped from its file, or read into memory.
+pub enum DatabaseBytes {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl AsRef<[u8]> for DatabaseBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(map) => map,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+impl DatabaseBytes {
+    fn load(entry: &DatabaseEntry) -> std::io::Result<Self> {
+        if !entry.mmap {
+            return std::fs::read(&entry.path).map(Self::Owned);
+        }
+        let file = File::open(&entry.path)?;
+        // SAFETY: a mapped file must never be modified in place (README, "Replacing
+        // a database"). A new version arrives as a new file, or is renamed over the
+        // old path, so the inode mapped here keeps its content until it is unmapped:
+        // geoipupdate renames, and HAPTIC delivers each version to a new
+        // content-addressed path (/var/lib/haptic/blobs/<sha256>) written to a
+        // temporary file and renamed. Truncating or rewriting a mapped file would
+        // fault (SIGBUS) or change records mid-lookup; `mmap = false` avoids that.
+        // `populate` reads the file into the page cache now, so lookups start warm
+        // instead of paying disk reads inside the SPOE call (README, "Memory").
+        unsafe { MmapOptions::new().populate().map(&file) }.map(Self::Mapped)
+    }
+}
+
+/// All MMDB readers opened at plugin init, keyed by operator alias.
 pub struct LoadedDatabases {
-    pub readers: BTreeMap<String, Reader<Vec<u8>>>,
+    pub readers: BTreeMap<String, Reader<DatabaseBytes>>,
+    mapped: BTreeSet<String>,
 }
 
 impl LoadedDatabases {
     /// Open every configured database file exactly once.
     pub fn open(entries: &BTreeMap<String, DatabaseEntry>) -> Result<Self, String> {
         let mut readers = BTreeMap::new();
+        let mut mapped = BTreeSet::new();
         for (alias, entry) in entries {
-            let reader = Reader::open_readfile(&entry.path).map_err(|e| {
-                format!("failed to open database '{alias}' at '{}': {e}", entry.path)
-            })?;
+            let bytes = DatabaseBytes::load(entry);
+            if matches!(bytes, Ok(DatabaseBytes::Mapped(_))) {
+                mapped.insert(alias.clone());
+            }
+            let reader = bytes
+                .map_err(MaxMindDbError::from)
+                .and_then(Reader::from_source)
+                .map_err(|e| {
+                    format!("failed to open database '{alias}' at '{}': {e}", entry.path)
+                })?;
             readers.insert(alias.clone(), reader);
         }
-        Ok(Self { readers })
+        Ok(Self { readers, mapped })
+    }
+
+    /// Whether the database under `alias` is memory-mapped; `None` if unknown.
+    pub fn is_mapped(&self, alias: &str) -> Option<bool> {
+        self.readers
+            .contains_key(alias)
+            .then(|| self.mapped.contains(alias))
     }
 }
 

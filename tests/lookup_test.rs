@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use maxmind_plugin::config::{DatabaseEntry, Lookup};
@@ -19,16 +20,37 @@ fn fixture_path(name: &str) -> String {
 }
 
 fn databases(entries: &[(&str, &str)]) -> LoadedDatabases {
-    let mut map = BTreeMap::new();
-    for (alias, file) in entries {
-        map.insert(
-            (*alias).to_string(),
-            DatabaseEntry {
-                path: fixture_path(file),
-            },
-        );
-    }
+    open_paths(
+        entries
+            .iter()
+            .map(|(alias, file)| (*alias, fixture_path(file), true)),
+    )
+}
+
+fn open_paths<'a>(entries: impl IntoIterator<Item = (&'a str, String, bool)>) -> LoadedDatabases {
+    let map: BTreeMap<String, DatabaseEntry> = entries
+        .into_iter()
+        .map(|(alias, path, mmap)| (alias.to_string(), DatabaseEntry { path, mmap }))
+        .collect();
     LoadedDatabases::open(&map).unwrap_or_else(|e| panic!("failed to open databases: {e}"))
+}
+
+/// A fresh directory under the system temp dir, removed on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("maxmind-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn lookup(name: &str, db: &str, path: &[&str], output: &str) -> Lookup {
@@ -261,4 +283,57 @@ fn ipv6_lookup_returns_record() {
     let (value, status) = execute_lookup(&l, &dbs, ip("2001:218::"), &warn());
     assert_eq!(value, "JP");
     assert_eq!(status, LookupStatus::Ok);
+}
+
+// --- Memory-mapped databases ---
+
+#[test]
+fn databases_are_memory_mapped_by_default() {
+    let dbs = databases(&[("city", "GeoIP2-City-Test.mmdb")]);
+    assert_eq!(dbs.is_mapped("city"), Some(true));
+    assert_eq!(dbs.is_mapped("unknown"), None);
+}
+
+#[test]
+fn mmap_false_reads_the_database_into_memory() {
+    let dbs = open_paths([("city", fixture_path("GeoIP2-City-Test.mmdb"), false)]);
+    assert_eq!(dbs.is_mapped("city"), Some(false));
+    let l = compile(lookup("cc", "city", &["country", "iso_code"], "out"));
+    let (value, status) = execute_lookup(&l, &dbs, ip("2001:218::"), &warn());
+    assert_eq!((value.as_str(), status), ("JP", LookupStatus::Ok));
+}
+
+#[test]
+fn mapped_database_keeps_serving_after_its_path_is_replaced_and_removed() {
+    let scratch = ScratchDir::new("replace");
+    let db_path = scratch.0.join("db.mmdb");
+    fs::copy(fixture_path("GeoIP2-City-Test.mmdb"), &db_path).unwrap();
+    let dbs = open_paths([("city", db_path.to_string_lossy().into_owned(), true)]);
+
+    // How updaters replace a database: write a new file, rename it over the
+    // old name, later unlink it. The mapped inode keeps its content.
+    let next = scratch.0.join("db.mmdb.tmp");
+    fs::copy(fixture_path("GeoIP2-Country-Test.mmdb"), &next).unwrap();
+    fs::rename(&next, &db_path).unwrap();
+    fs::remove_file(&db_path).unwrap();
+
+    let l = compile(lookup("city_name", "city", &["city", "names", "en"], "out"));
+    let (value, status) = execute_lookup(&l, &dbs, ip("2.125.160.216"), &warn());
+    assert_eq!((value.as_str(), status), ("Boxford", LookupStatus::Ok));
+}
+
+#[test]
+fn opening_a_missing_database_names_alias_and_path() {
+    let map = BTreeMap::from([(
+        "city".to_string(),
+        DatabaseEntry {
+            path: "/nonexistent/db.mmdb".to_string(),
+            mmap: true,
+        },
+    )]);
+    let err = LoadedDatabases::open(&map).err().expect("open must fail");
+    assert!(
+        err.contains("'city'") && err.contains("/nonexistent/db.mmdb"),
+        "{err}"
+    );
 }

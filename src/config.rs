@@ -8,6 +8,8 @@ const DEFAULT_INPUT_ARG: &str = "input";
 #[derive(Debug, Clone)]
 pub struct DatabaseEntry {
     pub path: String,
+    /// Map the file instead of reading it into memory (default `true`).
+    pub mmap: bool,
 }
 
 /// Operator-defined named extraction. Each lookup binds one SPOE message
@@ -28,6 +30,8 @@ pub struct Lookup {
 pub struct PluginConfig {
     pub databases: BTreeMap<String, DatabaseEntry>,
     pub lookups: Vec<Lookup>,
+    /// Lookup results the LRU cache holds; 0 disables it.
+    pub cache_size: usize,
 }
 
 impl PluginConfig {
@@ -46,8 +50,13 @@ impl PluginConfig {
 
         let databases = parse_databases(&context.config)?;
         let lookups = parse_lookups(&context.config)?;
+        let cache_size = parse_cache_size(&context.config)?;
 
-        let config = PluginConfig { databases, lookups };
+        let config = PluginConfig {
+            databases,
+            lookups,
+            cache_size,
+        };
         config.validate()?;
         Ok(config)
     }
@@ -109,6 +118,7 @@ impl PluginConfig {
             "type": "object",
             "required": ["databases", "lookups"],
             "properties": {
+                "cache_size": { "type": "integer", "minimum": 0 },
                 "databases": {
                     "type": "object",
                     "minProperties": 1,
@@ -116,7 +126,8 @@ impl PluginConfig {
                         "type": "object",
                         "required": ["path"],
                         "properties": {
-                            "path": { "type": "string" }
+                            "path": { "type": "string" },
+                            "mmap": { "type": "boolean" }
                         }
                     }
                 },
@@ -174,7 +185,13 @@ fn parse_databases(
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("database '{alias}' missing required 'path' string"))?
             .to_string();
-        out.insert(alias.as_str().to_string(), DatabaseEntry { path });
+        let mmap = match entry_table.get("mmap") {
+            None => true,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("database '{alias}' field 'mmap' must be a boolean"))?,
+        };
+        out.insert(alias.as_str().to_string(), DatabaseEntry { path, mmap });
     }
 
     // Also catch the 0.1.0 array shape (`[[plugins.params.databases]]`) which
@@ -188,6 +205,16 @@ fn parse_databases(
     }
 
     Ok(out)
+}
+
+fn parse_cache_size(config: &RHashMap<RString, ConfigValue>) -> Result<usize, String> {
+    let Some(value) = config.get("cache_size") else {
+        return Ok(0);
+    };
+    value
+        .as_integer()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| "'cache_size' must be a non-negative integer".to_string())
 }
 
 fn parse_lookups(config: &RHashMap<RString, ConfigValue>) -> Result<Vec<Lookup>, String> {
