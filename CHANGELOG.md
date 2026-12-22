@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 
 - `lock_databases` locks the mapped databases in memory (`mlock`), so no lookup waits for the disk. Off by default. A refused lock (no `CAP_IPC_LOCK`, `RLIMIT_MEMLOCK` too low) leaves the database serving unlocked, logs a warning and counts `lock_failures_total`; `locked_bytes` reports what is locked.
