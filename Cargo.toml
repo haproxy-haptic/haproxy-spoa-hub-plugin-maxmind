@@ -15,8 +15,10 @@ crate-type = ["cdylib", "rlib"]
 # only what they know and the install becomes a no-op).
 haproxy-spoa-hub-plugin-api = "0.8"
 maxminddb = "0.34"
+memmap2 = "0.9"
 serde = "1"
 log = "0.4"
+lru = "0.19"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

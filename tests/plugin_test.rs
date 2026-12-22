@@ -1,15 +1,13 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::time::Duration;
 
 use haproxy_spoa_hub_plugin_api::{
     ConfigValue, PluginContext, RHashMap, RString, RVec, SpoeMessage, SpoeValue, VarScope,
 };
 
 use maxmind_plugin::config::PluginConfig;
-use maxmind_plugin::lookup::{LookupRouter, load};
-use maxmind_plugin::plugin::process_message;
-use maxmind_plugin::warn_log::WarnOnce;
+use maxmind_plugin::lookup::load;
+use maxmind_plugin::plugin::{PluginState, process_message};
 
 const FIXTURES: &str = "tests/fixtures/MaxMind-DB/test-data";
 
@@ -167,6 +165,70 @@ fn config_with_databases_map_and_lookups_parses_correctly() {
     assert_eq!(config.lookups.len(), 1);
     assert_eq!(config.lookups[0].input, "input");
     assert_eq!(config.lookups[0].path, vec!["country", "iso_code"]);
+}
+
+fn city_lookup() -> ConfigValue {
+    lookups_array(vec![lookup_value(
+        "country_code",
+        "geoip-enrich",
+        "city",
+        None,
+        &["country", "iso_code"],
+        "geo_country",
+    )])
+}
+
+fn database_with(path: &str, key: &str, value: ConfigValue) -> ConfigValue {
+    let mut entry = RHashMap::new();
+    entry.insert(
+        RString::from("path"),
+        ConfigValue::String(RString::from(path)),
+    );
+    entry.insert(RString::from(key), value);
+    let mut table = RHashMap::new();
+    table.insert(RString::from("city"), ConfigValue::Table(entry));
+    ConfigValue::Table(table)
+}
+
+#[test]
+fn config_database_mmap_defaults_to_true() {
+    let city = fixture_path("GeoIP2-City-Test.mmdb");
+    let ctx = make_context(&[
+        ("databases", databases_table(&[("city", &city)])),
+        ("lookups", city_lookup()),
+    ]);
+    let config = PluginConfig::from_context(&ctx).unwrap();
+    assert!(config.databases["city"].mmap);
+}
+
+#[test]
+fn config_database_mmap_false_reads_into_memory() {
+    let city = fixture_path("GeoIP2-City-Test.mmdb");
+    let ctx = make_context(&[
+        (
+            "databases",
+            database_with(&city, "mmap", ConfigValue::Bool(false)),
+        ),
+        ("lookups", city_lookup()),
+    ]);
+    let config = PluginConfig::from_context(&ctx).unwrap();
+    assert!(!config.databases["city"].mmap);
+    let (dbs, _router) = load(config).unwrap();
+    assert_eq!(dbs.is_mapped("city"), Some(false));
+}
+
+#[test]
+fn config_database_mmap_must_be_a_boolean() {
+    let city = fixture_path("GeoIP2-City-Test.mmdb");
+    let ctx = make_context(&[
+        (
+            "databases",
+            database_with(&city, "mmap", ConfigValue::String(RString::from("yes"))),
+        ),
+        ("lookups", city_lookup()),
+    ]);
+    let err = PluginConfig::from_context(&ctx).unwrap_err();
+    assert!(err.contains("'mmap' must be a boolean"), "{err}");
 }
 
 #[test]
@@ -368,16 +430,8 @@ fn config_schema_is_valid_json() {
 // US1: end-to-end via process_message
 // =============================================================================
 
-fn build_state(
-    ctx: &PluginContext,
-) -> (
-    maxmind_plugin::lookup::LoadedDatabases,
-    LookupRouter,
-    WarnOnce,
-) {
-    let config = PluginConfig::from_context(ctx).unwrap();
-    let (dbs, router) = load(config).unwrap();
-    (dbs, router, WarnOnce::new(Duration::from_secs(60)))
+fn build_state(ctx: &PluginContext) -> PluginState {
+    PluginState::new(PluginConfig::from_context(ctx).unwrap()).unwrap()
 }
 
 fn assert_var(vars: &[haproxy_spoa_hub_plugin_api::TxnVariable], name: &str, expected: &str) {
@@ -409,15 +463,85 @@ fn process_message_emits_primary_and_status_variables() {
             )]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     let msg = make_message(
         "geoip-enrich",
         &[("input", SpoeValue::Ipv4([89, 160, 20, 128]))],
     );
-    let vars = process_message(&dbs, &router, &warn, &msg).unwrap();
+    let vars = process_message(&state, &msg).unwrap();
     assert_eq!(vars.len(), 2);
     assert_var(&vars, "geo_country", "SE");
     assert_var(&vars, "geo_country_status", "ok");
+}
+
+// =============================================================================
+// Lookup cache
+// =============================================================================
+
+fn cached_context(cache_size: Option<ConfigValue>) -> PluginContext {
+    let city = fixture_path("GeoIP2-City-Test.mmdb");
+    let mut params = vec![
+        ("databases", databases_table(&[("city", &city)])),
+        (
+            "lookups",
+            lookups_array(vec![
+                lookup_value(
+                    "country_code",
+                    "geoip-enrich",
+                    "city",
+                    None,
+                    &["country", "iso_code"],
+                    "geo_country",
+                ),
+                lookup_value(
+                    "postal",
+                    "geoip-enrich",
+                    "city",
+                    None,
+                    &["postal", "code"],
+                    "geo_postal",
+                ),
+            ]),
+        ),
+    ];
+    if let Some(size) = cache_size {
+        params.push(("cache_size", size));
+    }
+    make_context(&params)
+}
+
+#[test]
+fn config_cache_size_defaults_to_off() {
+    let config = PluginConfig::from_context(&cached_context(None)).unwrap();
+    assert_eq!(config.cache_size, 0);
+    assert!(PluginState::new(config).unwrap().cache.is_none());
+}
+
+#[test]
+fn config_cache_size_must_be_a_non_negative_integer() {
+    for bad in [ConfigValue::Integer(-1), ConfigValue::String("10".into())] {
+        let err = PluginConfig::from_context(&cached_context(Some(bad))).unwrap_err();
+        assert!(err.contains("'cache_size'"), "{err}");
+    }
+}
+
+#[test]
+fn cached_results_match_uncached_ones() {
+    let uncached = build_state(&cached_context(None));
+    let cached = build_state(&cached_context(Some(ConfigValue::Integer(16))));
+    let cache = cached.cache.as_ref().expect("cache enabled");
+    let addresses: [[u8; 4]; 3] = [[89, 160, 20, 128], [81, 2, 69, 160], [10, 0, 0, 1]];
+
+    for round in 0..2 {
+        for address in addresses {
+            let msg = make_message("geoip-enrich", &[("input", SpoeValue::Ipv4(address))]);
+            let want = process_message(&uncached, &msg).unwrap();
+            let got = process_message(&cached, &msg).unwrap();
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "round {round}");
+        }
+        // One entry per lookup and address, filled in the first round only.
+        assert_eq!(cache.len(), 2 * addresses.len(), "round {round}");
+    }
 }
 
 #[test]
@@ -437,12 +561,12 @@ fn process_message_for_unknown_message_returns_error() {
             )]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     let msg = make_message(
         "something-else",
         &[("input", SpoeValue::Ipv4([1, 1, 1, 1]))],
     );
-    let err = process_message(&dbs, &router, &warn, &msg).unwrap_err();
+    let err = process_message(&state, &msg).unwrap_err();
     assert!(err.contains("something-else"));
 }
 
@@ -463,9 +587,9 @@ fn process_message_for_private_ip_emits_not_found_status() {
             )]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     let msg = make_message("msg", &[("input", SpoeValue::Ipv4([127, 0, 0, 1]))]);
-    let vars = process_message(&dbs, &router, &warn, &msg).unwrap();
+    let vars = process_message(&state, &msg).unwrap();
     assert_var(&vars, "out", "");
     assert_var(&vars, "out_status", "not_found");
 }
@@ -487,12 +611,12 @@ fn process_message_for_invalid_ip_string_emits_error_status() {
             )]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     let msg = make_message(
         "msg",
         &[("input", SpoeValue::String(RString::from("not-an-ip")))],
     );
-    let vars = process_message(&dbs, &router, &warn, &msg).unwrap();
+    let vars = process_message(&state, &msg).unwrap();
     assert_var(&vars, "out", "");
     assert_var(&vars, "out_status", "error");
 }
@@ -514,10 +638,10 @@ fn process_message_with_missing_input_arg_returns_hub_error() {
             )]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     // Send a message that's missing the configured input arg.
     let msg = make_message("msg", &[("other", SpoeValue::Ipv4([1, 1, 1, 1]))]);
-    let err = process_message(&dbs, &router, &warn, &msg).unwrap_err();
+    let err = process_message(&state, &msg).unwrap_err();
     assert!(err.contains("lk"));
     assert!(err.contains("client_ip"));
 }
@@ -543,7 +667,7 @@ fn lookup_reads_custom_input_arg_name() {
             )]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     let msg = make_message(
         "msg",
         &[
@@ -551,7 +675,7 @@ fn lookup_reads_custom_input_arg_name() {
             ("client_ip", SpoeValue::Ipv4([89, 160, 20, 128])),
         ],
     );
-    let vars = process_message(&dbs, &router, &warn, &msg).unwrap();
+    let vars = process_message(&state, &msg).unwrap();
     // Must use client_ip, not ip — so the result is SE, not empty.
     assert_var(&vars, "out", "SE");
     assert_var(&vars, "out_status", "ok");
@@ -592,12 +716,12 @@ fn multi_lookup_per_message_executes_all_and_returns_union() {
             ]),
         ),
     ]);
-    let (dbs, router, warn) = build_state(&ctx);
+    let state = build_state(&ctx);
     let msg = make_message(
         "geoip-enrich",
         &[("input", SpoeValue::Ipv4([89, 160, 20, 128]))],
     );
-    let vars = process_message(&dbs, &router, &warn, &msg).unwrap();
+    let vars = process_message(&state, &msg).unwrap();
     assert_eq!(
         vars.len(),
         4,
@@ -641,13 +765,13 @@ fn removing_a_lookup_removes_only_its_variables() {
     let msg = make_message("m", &[("input", SpoeValue::Ipv4([89, 160, 20, 128]))]);
 
     let ctx3 = make_context(&[("databases", dbs_table.clone()), ("lookups", three_lookups)]);
-    let (dbs3, r3, w3) = build_state(&ctx3);
-    let vars3 = process_message(&dbs3, &r3, &w3, &msg).unwrap();
+    let state3 = build_state(&ctx3);
+    let vars3 = process_message(&state3, &msg).unwrap();
     assert_eq!(vars3.len(), 6);
 
     let ctx2 = make_context(&[("databases", dbs_table), ("lookups", two_lookups)]);
-    let (dbs2, r2, w2) = build_state(&ctx2);
-    let vars2 = process_message(&dbs2, &r2, &w2, &msg).unwrap();
+    let state2 = build_state(&ctx2);
+    let vars2 = process_message(&state2, &msg).unwrap();
     assert_eq!(vars2.len(), 4);
     assert!(vars2.iter().all(|v| v.name.as_str() != "var_b"));
     assert!(vars2.iter().all(|v| v.name.as_str() != "var_b_status"));

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Optional lookup cache**: `cache_size` keeps that many lookup results (one per lookup and input address) in an LRU cache, like HAProxy Enterprise's `maxmind-cache-size`. Off by default. About 170 bytes per entry; a reload starts with an empty cache. Metrics `cache_hits_total` and `cache_misses_total`.
+- Per-database `mmap` (default `true`); `mmap = false` restores reading the file into memory, for files that are rewritten in place.
+
+### Changed
+
+- Databases are memory-mapped and read into the page cache at load instead of copied into the plugin's memory. The pages are reclaimable, so the kernel keeps the hot part under memory pressure instead of OOM-killing the hub, and a reload no longer holds two private copies. Never modify a mapped file in place; see "Replacing a database" in the README.
+
+### Fixed
+
+- A reloaded plugin instance served the configuration and databases of the first instance in the process: state lived in a process-wide `OnceLock` that a second `init` could not replace, so a new database path or lookup set took effect only after a hub restart. State now belongs to the instance.
+
 ## [0.5.2] - 2026-12-08
 
 ### Changed
