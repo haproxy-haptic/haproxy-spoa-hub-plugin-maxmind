@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use maxmind_plugin::config::{DatabaseEntry, Lookup};
 use maxmind_plugin::lookup::{
-    CompiledLookup, LoadedDatabases, LookupRouter, LookupStatus, execute_lookup,
+    CompiledLookup, LoadedDatabases, LookupRouter, LookupStatus, Records, execute_lookup,
+    execute_lookup_in,
 };
 use maxmind_plugin::warn_log::WarnOnce;
 
@@ -336,4 +337,37 @@ fn opening_a_missing_database_names_alias_and_path() {
         err.contains("'city'") && err.contains("/nonexistent/db.mmdb"),
         "{err}"
     );
+}
+
+// --- One tree walk per database and address ---
+
+#[test]
+fn lookups_sharing_a_database_walk_its_tree_once() {
+    let dbs = databases(&[
+        ("city", "GeoIP2-City-Test.mmdb"),
+        ("asn", "GeoLite2-ASN-Test.mmdb"),
+    ]);
+    let lookups: Vec<CompiledLookup> = LookupRouter::from_lookups(vec![
+        lookup("a", "city", &["country", "iso_code"], "o1"),
+        lookup("b", "asn", &["autonomous_system_number"], "o2"),
+        lookup("c", "city", &["city", "names", "en"], "o3"),
+        lookup("d", "city", &["subdivisions", "0", "iso_code"], "o4"),
+    ])
+    .compiled;
+    let address = ip("89.160.20.128");
+    let mut records = Records::new(&dbs);
+    for l in &lookups {
+        let shared = execute_lookup_in(&mut records, l, address, &warn());
+        assert_eq!(
+            shared,
+            execute_lookup(l, &dbs, address, &warn()),
+            "{}",
+            l.name
+        );
+    }
+    assert_eq!(records.walks(), 2);
+
+    // Another address is another walk, also for a database already walked.
+    execute_lookup_in(&mut records, &lookups[0], ip("2001:218::"), &warn());
+    assert_eq!(records.walks(), 3);
 }

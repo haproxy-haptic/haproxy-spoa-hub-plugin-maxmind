@@ -32,6 +32,8 @@ pub struct PluginConfig {
     pub lookups: Vec<Lookup>,
     /// Lookup results the LRU cache holds; 0 disables it.
     pub cache_size: usize,
+    /// Lock mapped databases in memory (mlock).
+    pub lock_databases: bool,
 }
 
 impl PluginConfig {
@@ -51,11 +53,18 @@ impl PluginConfig {
         let databases = parse_databases(&context.config)?;
         let lookups = parse_lookups(&context.config)?;
         let cache_size = parse_cache_size(&context.config)?;
+        let lock_databases = match context.config.get("lock_databases") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| "'lock_databases' must be a boolean".to_string())?,
+        };
 
         let config = PluginConfig {
             databases,
             lookups,
             cache_size,
+            lock_databases,
         };
         config.validate()?;
         Ok(config)
@@ -119,6 +128,7 @@ impl PluginConfig {
             "required": ["databases", "lookups"],
             "properties": {
                 "cache_size": { "type": "integer", "minimum": 0 },
+                "lock_databases": { "type": "boolean" },
                 "databases": {
                     "type": "object",
                     "minProperties": 1,
