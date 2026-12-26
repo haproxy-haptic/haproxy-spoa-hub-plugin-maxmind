@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Gauges `database_build_timestamp_seconds` (the database's `build_epoch`) and `database_loaded_timestamp_seconds` (when the serving instance loaded it), labelled by `database`, so the age of each database is `time() - <gauge>` in PromQL. The serving instance sets them, and `locked_bytes`, again at most every 10 seconds, so they describe the instance that serves even when a reload keeps the previous one.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

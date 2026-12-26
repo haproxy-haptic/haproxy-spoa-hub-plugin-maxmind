@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haproxy_spoa_hub_plugin_api::{
     MetricRecorder, ProcessingResult, RVec, SpoeMessage, SpoeValue, TxnVariable, define_plugin,
@@ -14,6 +15,9 @@ use crate::warn_log::WarnOnce;
 
 const WARN_DEDUP_WINDOW: Duration = Duration::from_secs(300);
 
+/// How often the serving instance sets its gauges again.
+const GAUGE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Plugin-scoped metric recorder; silent no-op on pre-v0.6 hubs.
 static METRICS: MetricRecorder = MetricRecorder::new();
 
@@ -24,24 +28,81 @@ pub struct PluginState {
     pub router: LookupRouter,
     pub warn_once: WarnOnce,
     pub cache: Option<LookupCache>,
+    /// Wall-clock time this instance loaded its databases, in Unix seconds.
+    loaded_at: f64,
+    created: Instant,
+    /// Milliseconds after `created` at which the gauges were last set.
+    last_report_ms: AtomicU64,
+    report_interval: Duration,
 }
 
 impl PluginState {
     pub fn new(config: PluginConfig) -> Result<Self, String> {
         let cache = LookupCache::new(config.cache_size);
         let (databases, router) = load(config)?;
-        // The instance a reload creates reports its own state; gauges replace
-        // what the instance before it reported.
-        METRICS.gauge("locked_bytes", &[], databases.locked_bytes() as f64);
+        Ok(Self::from_parts(databases, router, cache))
+    }
+
+    /// The state serving `databases` through `router`, loaded now. Reports its
+    /// gauges like every new instance.
+    pub fn from_parts(
+        databases: LoadedDatabases,
+        router: LookupRouter,
+        cache: Option<LookupCache>,
+    ) -> Self {
+        let loaded_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
         for (alias, _) in &databases.lock_failures {
             METRICS.counter("lock_failures_total", &[("database", alias)], 1);
         }
-        Ok(Self {
+        let state = Self {
             databases,
             router,
             warn_once: WarnOnce::new(WARN_DEDUP_WINDOW),
             cache,
-        })
+            loaded_at,
+            created: Instant::now(),
+            last_report_ms: AtomicU64::new(0),
+            report_interval: GAUGE_REPORT_INTERVAL,
+        };
+        state.report_gauges();
+        state
+    }
+
+    /// Set this instance's gauges. The instance a reload creates reports its
+    /// own state at init; gauges replace what the instance before it reported.
+    fn report_gauges(&self) {
+        METRICS.gauge("locked_bytes", &[], self.databases.locked_bytes() as f64);
+        for (alias, reader) in &self.databases.readers {
+            let labels = [("database", alias.as_str())];
+            METRICS.gauge(
+                "database_build_timestamp_seconds",
+                &labels,
+                reader.metadata().build_epoch as f64,
+            );
+            METRICS.gauge("database_loaded_timestamp_seconds", &labels, self.loaded_at);
+        }
+    }
+
+    /// Set the gauges again at most once per `report_interval`. A reload can
+    /// create and initialise an instance that never serves, when the hub keeps
+    /// the previous one after a later step of that reload fails; the instance
+    /// that serves then corrects what the unused one reported.
+    fn refresh_gauges(&self) {
+        let now = u64::try_from(self.created.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last = self.last_report_ms.load(Ordering::Relaxed);
+        let interval = u64::try_from(self.report_interval.as_millis()).unwrap_or(u64::MAX);
+        if now.saturating_sub(last) < interval {
+            return;
+        }
+        if self
+            .last_report_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.report_gauges();
+        }
     }
 
     /// One lookup's result, from the cache when it holds it.
@@ -76,6 +137,7 @@ pub fn process_message(
     state: &PluginState,
     message: &SpoeMessage,
 ) -> Result<RVec<TxnVariable>, String> {
+    state.refresh_gauges();
     let router = &state.router;
     let warn_once = &state.warn_once;
     let indices = router
@@ -192,11 +254,20 @@ define_plugin!(MaxmindPlugin, {
 
 #[cfg(test)]
 mod tests {
-    use haproxy_spoa_hub_plugin_api::{ConfigValue, PluginContext, RHashMap, RString};
+    use std::ffi::c_void;
+    use std::sync::{Mutex, Once};
+
+    use haproxy_spoa_hub_plugin_api::{
+        ConfigValue, MetricKind, MetricLabel, PluginContext, RHashMap, RSlice, RStr, RString,
+    };
 
     use super::*;
 
     fn context(output_var: &str) -> PluginContext {
+        context_for("city", output_var)
+    }
+
+    fn context_for(alias: &str, output_var: &str) -> PluginContext {
         let string = |s: &str| ConfigValue::String(RString::from(s));
         let mut database = RHashMap::new();
         database.insert(
@@ -204,12 +275,12 @@ mod tests {
             string("tests/fixtures/MaxMind-DB/test-data/GeoIP2-City-Test.mmdb"),
         );
         let mut databases = RHashMap::new();
-        databases.insert(RString::from("city"), ConfigValue::Table(database));
+        databases.insert(RString::from(alias), ConfigValue::Table(database));
         let mut lookup = RHashMap::new();
         for (key, value) in [
             ("name", "country"),
             ("message", "geo"),
-            ("database", "city"),
+            ("database", alias),
             ("output_var", output_var),
         ] {
             lookup.insert(RString::from(key), string(value));
@@ -261,5 +332,112 @@ mod tests {
 
         assert_eq!(output_names(&first), ["first", "first_status"]);
         assert_eq!(output_names(&second), ["second", "second_status"]);
+    }
+
+    /// Build epoch of the MaxMind-DB test databases (`mmdblookup --verbose`).
+    const FIXTURE_BUILD_EPOCH: f64 = 1_770_245_369.0;
+
+    /// Every gauge the plugin set: name, `database` label, value.
+    static GAUGES: Mutex<Vec<(String, String, f64)>> = Mutex::new(Vec::new());
+
+    extern "C" fn capture(
+        _ctx: *const c_void,
+        name: RStr<'_>,
+        labels: RSlice<'_, MetricLabel<'_>>,
+        value: f64,
+        kind: MetricKind,
+    ) {
+        if !matches!(kind, MetricKind::Gauge) {
+            return;
+        }
+        let database = labels
+            .iter()
+            .find(|(k, _)| k.as_str() == "database")
+            .map(|(_, v)| v.as_str().to_string())
+            .unwrap_or_default();
+        GAUGES
+            .lock()
+            .unwrap()
+            .push((name.as_str().to_string(), database, value));
+    }
+
+    fn install_capture() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| METRICS.install(capture, std::ptr::null()));
+    }
+
+    /// The value the gauge `name` of database `alias` was last set to.
+    fn last_gauge(name: &str, alias: &str) -> Option<f64> {
+        GAUGES
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, a, _)| n == name && a == alias)
+            .map(|&(_, _, v)| v)
+    }
+
+    fn now_seconds() -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    }
+
+    #[test]
+    fn init_reports_the_build_time_of_each_database() {
+        install_capture();
+        let mut plugin = MaxmindPlugin::__new();
+        plugin
+            .__init(&context_for("build_time", "country"))
+            .expect("init");
+
+        assert_eq!(
+            last_gauge("database_build_timestamp_seconds", "build_time"),
+            Some(FIXTURE_BUILD_EPOCH)
+        );
+    }
+
+    #[test]
+    fn init_reports_when_the_instance_loaded_each_database() {
+        install_capture();
+        let before = now_seconds();
+        let mut plugin = MaxmindPlugin::__new();
+        plugin
+            .__init(&context_for("load_time", "country"))
+            .expect("init");
+        let after = now_seconds();
+
+        let loaded =
+            last_gauge("database_loaded_timestamp_seconds", "load_time").expect("loaded gauge set");
+        assert!(
+            (before..=after).contains(&loaded),
+            "{loaded} not within [{before}, {after}]"
+        );
+    }
+
+    // A reload whose new instance never serves (the hub kept the old one)
+    // must not leave the gauges describing the unused instance.
+    #[test]
+    fn the_serving_instance_reports_its_databases_again() {
+        install_capture();
+        let gauge = "database_loaded_timestamp_seconds";
+        let mut first = MaxmindPlugin::__new();
+        first
+            .__init(&context_for("serving", "country"))
+            .expect("init first");
+        let first_loaded = last_gauge(gauge, "serving").expect("first reported");
+        std::thread::sleep(Duration::from_millis(5));
+        let mut second = MaxmindPlugin::__new();
+        second
+            .__init(&context_for("serving", "country"))
+            .expect("init second");
+        let second_loaded = last_gauge(gauge, "serving").expect("second reported");
+        assert!(second_loaded > first_loaded);
+
+        first.state.as_mut().unwrap().report_interval = Duration::ZERO;
+        output_names(&first);
+
+        assert_eq!(last_gauge(gauge, "serving"), Some(first_loaded));
     }
 }
