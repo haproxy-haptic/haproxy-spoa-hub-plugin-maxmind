@@ -213,6 +213,19 @@ Never modify a mapped file in place. Deliver a new version as a new file and poi
 
 The plugin does not watch its files. A new version takes effect when the hub reloads the plugin, for example because its params name a new path.
 
+### Database age
+
+Two gauges per configured database tell you how old the data it serves is, and whether a new version has arrived:
+
+| metric | kind | labels |
+|---|---|---|
+| `database_build_timestamp_seconds` | gauge | `database` |
+| `database_loaded_timestamp_seconds` | gauge | `database` |
+
+`database_build_timestamp_seconds` is the database's `build_epoch` metadata field: when the vendor built the file, in seconds since the Unix epoch. `database_loaded_timestamp_seconds` is when the serving plugin instance loaded it. `database` is the alias from `[plugins.params.databases]`. Both appear under the hub's `plugin_maxmind_` prefix, so the age of the data is `time() - plugin_maxmind_database_build_timestamp_seconds` in PromQL, and the time since the last reload is `time() - plugin_maxmind_database_loaded_timestamp_seconds`.
+
+Each instance sets both at init, and the serving instance sets them again at most every 10 seconds while it handles messages, so they describe the instance that serves even when a reload ends up keeping the previous one. The hub cannot remove a series: a database you remove from the configuration keeps its last values until the hub restarts.
+
 ### Lookup cache
 
 `cache_size` enables an LRU cache of lookup results, like the `maxmind-cache-size` setting of HAProxy Enterprise's MaxMind module. It holds one entry per lookup and input address and answers a repeated lookup without reading the database, in about 0.3 µs. It helps most when a few clients make most requests, and it keeps their results available when the kernel has dropped the pages they live on.

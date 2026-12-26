@@ -122,14 +122,15 @@ fn bench_lookups(c: &mut Criterion) {
             "geo_asn",
         ),
     ];
-    let combined = |cache_size: usize| PluginState {
-        databases: open_databases(&[
-            ("city", "GeoIP2-City-Test.mmdb"),
-            ("asn", "GeoLite2-ASN-Test.mmdb"),
-        ]),
-        router: LookupRouter::from_lookups(combined_lookups.clone()),
-        warn_once: WarnOnce::new(Duration::from_secs(300)),
-        cache: LookupCache::new(cache_size),
+    let combined = |cache_size: usize| {
+        PluginState::from_parts(
+            open_databases(&[
+                ("city", "GeoIP2-City-Test.mmdb"),
+                ("asn", "GeoLite2-ASN-Test.mmdb"),
+            ]),
+            LookupRouter::from_lookups(combined_lookups.clone()),
+            LookupCache::new(cache_size),
+        )
     };
     let msg = make_message("geoip-enrich", [89, 160, 20, 128]);
     let uncached = combined(0);
@@ -144,15 +145,15 @@ fn bench_lookups(c: &mut Criterion) {
 
     // Nine lookups over five databases in one message: the shape of an
     // enrichment that reads several fields from each of several databases.
-    let wide = PluginState {
-        databases: open_databases(&[
+    let wide = PluginState::from_parts(
+        open_databases(&[
             ("city", "GeoIP2-City-Test.mmdb"),
             ("country", "GeoIP2-Country-Test.mmdb"),
             ("asn", "GeoLite2-ASN-Test.mmdb"),
             ("isp", "GeoIP2-ISP-Test.mmdb"),
             ("anon", "GeoIP2-Anonymous-IP-Test.mmdb"),
         ]),
-        router: LookupRouter::from_lookups(vec![
+        LookupRouter::from_lookups(vec![
             lookup("c1", "city", "m", &["country", "iso_code"], "o1"),
             lookup("c2", "city", "m", &["city", "names", "en"], "o2"),
             lookup("c3", "city", "m", &["subdivisions", "0", "iso_code"], "o3"),
@@ -163,9 +164,8 @@ fn bench_lookups(c: &mut Criterion) {
             lookup("i1", "isp", "m", &["isp"], "o8"),
             lookup("n1", "anon", "m", &["is_anonymous"], "o9"),
         ]),
-        warn_once: WarnOnce::new(Duration::from_secs(300)),
-        cache: None,
-    };
+        None,
+    );
     let wide_msg = make_message("m", [89, 160, 20, 128]);
     c.bench_function("nine_lookups_five_databases", |b| {
         b.iter(|| process_message(&wide, &wide_msg));
